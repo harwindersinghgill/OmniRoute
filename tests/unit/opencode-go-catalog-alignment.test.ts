@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 const { opencode_goProvider } =
   await import("../../open-sse/config/providers/registry/opencode/go/index.ts");
 const { getResolvedModelCapabilities } = await import("../../src/lib/modelCapabilities.ts");
+const { getTokenLimit } = await import("../../open-sse/services/contextManager.ts");
 
 function modelIds(): string[] {
   return (opencode_goProvider.models ?? []).map((m) => m.id);
@@ -51,6 +52,12 @@ test("opencode-go preserves the pre-existing minimax-m3 and qwen routing via tar
   );
   assert.equal(byId.get("minimax-m3")?.targetFormat, "claude");
   assert.equal(byId.get("qwen3.7-max")?.targetFormat, "claude");
+});
+
+test("opencode-go default context window is 1M", () => {
+  assert.equal(opencode_goProvider.defaultContextLength, 1048576);
+  // Probe id has no DB override or static spec: exercises the registry default.
+  assert.equal(getTokenLimit("opencode-go", "default-window-probe"), 1048576);
 });
 
 test("opencode-go hy3 variants expose their context window to combo compatibility filtering", () => {

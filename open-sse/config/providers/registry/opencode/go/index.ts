@@ -12,7 +12,7 @@ export const opencode_goProvider: RegistryEntry = {
   authType: "apikey",
   authHeader: "Authorization",
   authPrefix: "Bearer",
-  defaultContextLength: 200000,
+  defaultContextLength: 1048576,
   models: [
     // Port from decolua/9router 8efacc11: align with official Go endpoints —
     // glm-5.2 is now advertised and Kimi chat traffic must route through
