@@ -57,6 +57,9 @@ const IGNORE_FROM_CODE = new Set([
   // Agent environment / system execution paths.
   "PROJECT_ROOT",
   "ARTIFACTS_DIR",
+  // Dedicated turn-node retention cadence: documented in ENVIRONMENT.md, read
+  // from the operator .env (not templated in .env.example).
+  "OMNIROUTE_TURN_NODES_CLEANUP_INTERVAL_MS",
   // OS / Node internals frequently surfaced by indirect dependencies.
   "APPDATA",
   "LOCALAPPDATA",
@@ -264,6 +267,12 @@ const DOC_ONLY_ALLOWLIST = new Set([
   // SQL keyword mentioned in the new VACUUM scheduler docs (#4437).
   // The check's regex picks up the bare word in description text.
   "VACUUM",
+  // 2026-12-02 runtime-bridge knobs documented in ENVIRONMENT.md; the
+  // operator .env supplies them and they are intentionally not templated
+  // in .env.example.
+  "OMNIROUTE_PRESSURE_RECOVERY_RATIO",
+  "OMNIROUTE_PRESSURE_CRITICAL_HOLD_MS",
+  "OMNIROUTE_TURN_NODES_CLEANUP_INTERVAL_MS",
 ]);
 
 // Vars present in .env.example but intentionally absent from ENVIRONMENT.md.

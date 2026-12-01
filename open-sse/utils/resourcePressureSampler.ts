@@ -196,6 +196,12 @@ function parseMemoryStatBytes(text: string | null, key: string): number | null {
   return null;
 }
 
+function parseByteCounter(text: string | null): number | null {
+  if (text == null) return null;
+  if (text.trim() === "0") return 0;
+  return sanitizeMemoryBytes(text);
+}
+
 function parsePsi(text: string | null): ResourceSignals["psi"] {
   if (!text) return null;
   const result: NonNullable<ResourceSignals["psi"]> = {
@@ -268,6 +274,7 @@ export async function sampleResourceSignals(
         readText(path.join(cgroupDirectory, "memory.events")),
         readText(path.join(cgroupDirectory, "memory.stat")),
         readText(path.join(cgroupDirectory, "memory.pressure")),
+        readText(path.join(cgroupDirectory, "memory.swap.current")),
       ])
     : null;
   // Named bindings instead of positional indices: the read order above is
@@ -280,6 +287,7 @@ export async function sampleResourceSignals(
     events: cgroupReads?.[3] ?? null,
     stat: cgroupReads?.[4] ?? null,
     pressure: cgroupReads?.[5] ?? null,
+    swap: cgroupReads?.[6] ?? null,
   };
   // /proc/pressure/memory is HOST-WIDE: inside a container it reports every
   // workload on the machine, so an unrelated service swapping can shed this
@@ -295,6 +303,7 @@ export async function sampleResourceSignals(
     v8: { heapUsedBytes: heapUsed, heapLimitBytes: heapLimit },
     process: {
       rssBytes: Math.max(0, Math.floor(memory.rss || 0)),
+      heapTotalBytes: Math.max(0, Math.floor(memory.heapTotal || 0)),
       externalBytes: Math.max(0, Math.floor(memory.external || 0)),
       arrayBuffersBytes: Math.max(0, Math.floor(memory.arrayBuffers || 0)),
       availableBytes: safeNumber(deps.availableMemory ?? (() => process.availableMemory?.())),
@@ -306,6 +315,8 @@ export async function sampleResourceSignals(
       highBytes: sanitizeMemoryBytes(cgroupFiles.high),
       fileBytes: parseMemoryStatBytes(cgroupFiles.stat, "file"),
       shmemBytes: parseMemoryStatBytes(cgroupFiles.stat, "shmem"),
+      anonBytes: parseMemoryStatBytes(cgroupFiles.stat, "anon"),
+      swapBytes: parseByteCounter(cgroupFiles.swap),
       events: parseMemoryEvents(cgroupFiles.events),
     },
     psi: parsedPsi ? { ...parsedPsi, psiSource: psiWinner?.psiSource ?? null } : null,

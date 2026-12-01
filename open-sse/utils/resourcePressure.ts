@@ -39,6 +39,10 @@ export type ResourcePressureRuntimeOptions = {
   staleAfterMs?: number;
   maxStaleMs?: number;
   retryAfterMs?: number;
+  /** PERM-1: background sampling cadence in ms; 0 disables the timer. */
+  backgroundRefreshMs?: number;
+  /** PERM-2: periodic attribution cadence in ms; 0 disables the timer. */
+  telemetryIntervalMs?: number;
   samplerDeps?: SampleResourceSignalsDeps;
 };
 
@@ -71,6 +75,48 @@ function formatSignalDetail(signals: ResourceSignals | null): string {
   if (!signals) return "";
   const { cgroup } = signals;
   return ` cgroup(current=${cgroup.currentBytes}, file=${cgroup.fileBytes}, shmem=${cgroup.shmemBytes ?? null}, workingSet=${workingSetBytes(cgroup)}, max=${cgroup.maxBytes}, high=${cgroup.highBytes})`;
+}
+
+export type MemoryAttribution = {
+  rssMiB: number | null;
+  heapTotalMiB: number | null;
+  heapUsedMiB: number | null;
+  externalMiB: number | null;
+  arrayBuffersMiB: number | null;
+  heapLimitMiB: number | null;
+  cgroupAnonMiB: number | null;
+  cgroupWorkingSetMiB: number | null;
+  cgroupMaxMiB: number | null;
+  swapMiB: number | null;
+  severity: string;
+  reason: string;
+};
+
+/**
+ * PERM-2 / F8: one structured, secret-free line that separates the V8 heap from
+ * native/runtime memory. The 2026-12-01 incident could not be attributed because
+ * no runtime counter reported external/arrayBuffers; this closes that gap.
+ */
+export function describeMemoryAttribution(
+  signals: ResourceSignals,
+  state: ResourcePressureState
+): MemoryAttribution {
+  const toMiB = (bytes: number | null | undefined): number | null =>
+    bytes == null ? null : Math.round(bytes / MB);
+  return {
+    rssMiB: toMiB(signals.process.rssBytes),
+    heapTotalMiB: toMiB(signals.process.heapTotalBytes),
+    heapUsedMiB: toMiB(signals.v8.heapUsedBytes),
+    externalMiB: toMiB(signals.process.externalBytes),
+    arrayBuffersMiB: toMiB(signals.process.arrayBuffersBytes),
+    heapLimitMiB: toMiB(signals.v8.heapLimitBytes),
+    cgroupAnonMiB: toMiB(signals.cgroup.anonBytes),
+    cgroupWorkingSetMiB: toMiB(workingSetBytes(signals.cgroup)),
+    cgroupMaxMiB: toMiB(signals.cgroup.maxBytes),
+    swapMiB: toMiB(signals.cgroup.swapBytes),
+    severity: state.severity,
+    reason: state.reason,
+  };
 }
 
 function buildCriticalGuard(): ResourcePressureGuardResult {
@@ -127,6 +173,18 @@ export function createResourcePressureRuntime(
   const staleAfterMs = requireDuration("staleAfterMs", options.staleAfterMs ?? 1_000);
   const maxStaleMs = requireDuration("maxStaleMs", options.maxStaleMs ?? 30_000);
   const retryAfterMs = requireDuration("retryAfterMs", options.retryAfterMs ?? 1_000);
+  // PERM-1: keep observing while request traffic is paused. Without this the
+  // state machine only advances inside check(), so a tripped guard stays frozen
+  // at critical for as long as clients stay away (observed 2026-12-01).
+  const backgroundRefreshMs = requireDuration(
+    "backgroundRefreshMs",
+    options.backgroundRefreshMs ?? 5_000
+  );
+  // PERM-2: periodic attribution, plus one line per severity transition.
+  const telemetryIntervalMs = requireDuration(
+    "telemetryIntervalMs",
+    options.telemetryIntervalMs ?? 300_000
+  );
   if (maxStaleMs < staleAfterMs) {
     throw new RangeError("maxStaleMs must be greater than or equal to staleAfterMs");
   }
@@ -145,8 +203,14 @@ export function createResourcePressureRuntime(
 
   let lastSignals: ResourceSignals | null = null;
   let state = emptyState();
+  const emitAttribution = (signals: ResourceSignals | null): void => {
+    if (signals == null) return;
+    console.log(`[MemoryAttribution] ${JSON.stringify(describeMemoryAttribution(signals, state))}`);
+  };
   let lastRefreshAtMs = Number.NEGATIVE_INFINITY;
   let nextRefreshAtMs = Number.NEGATIVE_INFINITY;
+  /** Retry-after timestamp for the background timer (failed samples only). */
+  let nextRetryAtMs = Number.NEGATIVE_INFINITY;
   let scheduled = false;
   let inFlight: Promise<void> | null = null;
   let disposed = false;
@@ -187,12 +251,18 @@ export function createResourcePressureRuntime(
           );
         }
         lastStatSkewed = statSkewed;
+        const previousSeverity = state.severity;
         state = tracker.observe(signals);
+        if (state.severity !== previousSeverity) emitAttribution(signals);
         lastRefreshAtMs = settledAtMs;
         nextRefreshAtMs = settledAtMs + staleAfterMs;
+        nextRetryAtMs = Number.NEGATIVE_INFINITY;
       })
       .catch(() => {
-        if (!disposed) nextRefreshAtMs = nowMs() + retryAfterMs;
+        if (!disposed) {
+          nextRefreshAtMs = nowMs() + retryAfterMs;
+          nextRetryAtMs = nowMs() + retryAfterMs;
+        }
       })
       .finally(() => {
         inFlight = null;
@@ -204,6 +274,25 @@ export function createResourcePressureRuntime(
     scheduled = true;
     schedule(refresh);
   };
+
+  // unref() keeps both timers from holding the event loop open, so tests and
+  // graceful shutdown are not blocked; dispose() clears them on reload.
+  let backgroundTimer: ReturnType<typeof setInterval> | null = null;
+  if (backgroundRefreshMs > 0) {
+    backgroundTimer = setInterval(() => {
+      // Respect retryAfterMs: a failed sample must not be retried faster than
+      // the configured backoff just because the background tick fired.
+      if (!disposed && nowMs() >= nextRetryAtMs) scheduleRefresh();
+    }, backgroundRefreshMs);
+    backgroundTimer.unref?.();
+  }
+  let telemetryTimer: ReturnType<typeof setInterval> | null = null;
+  if (telemetryIntervalMs > 0) {
+    telemetryTimer = setInterval(() => {
+      if (!disposed) emitAttribution(lastSignals);
+    }, telemetryIntervalMs);
+    telemetryTimer.unref?.();
+  }
 
   return {
     check() {
@@ -225,6 +314,10 @@ export function createResourcePressureRuntime(
           lastTransitionAtMs: now,
           observedAtMs: now,
         };
+        // PERM-2: the immediate heap guard bypasses the tracker, so log the
+        // transition here; otherwise a real v8_heap_absolute incident produces
+        // no critical line and the next sample reads as a false recovery.
+        emitAttribution(lastSignals);
         return immediate;
       }
       const cacheAge = lastSignals ? Math.max(0, now - lastRefreshAtMs) : Number.POSITIVE_INFINITY;
@@ -246,6 +339,14 @@ export function createResourcePressureRuntime(
     dispose() {
       disposed = true;
       scheduled = false;
+      if (backgroundTimer) {
+        clearInterval(backgroundTimer);
+        backgroundTimer = null;
+      }
+      if (telemetryTimer) {
+        clearInterval(telemetryTimer);
+        telemetryTimer = null;
+      }
     },
   };
 }

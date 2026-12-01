@@ -26,22 +26,34 @@ services:
       - HOSTNAME=0.0.0.0
       - DATA_DIR=/app/data
       - OMNIROUTE_BASE_PATH=${OMNIROUTE_BASE_PATH:-}
+      # 2026-12-02 runtime bridge (see Step-0 forensic report)
+      - MALLOC_ARENA_MAX=2
+      # 2 heavy slots on a pressured heap, plus 4 healthy-heap headroom slots:
+      # 2 + 4 = 6 concurrent heavy / 1M-context requests while heapUsed/heap_size
+      # stays below the 0.75 shed ratio, throttling back to 2 under real heap
+      # pressure (docs/reference/ENVIRONMENT.md, docs/guides/DOCKER_GUIDE.md).
+      # HEAVY_TOOL_COUNT=200 keeps 127-142-tool agent turns out of the heavy
+      # class, so the headroom serves genuine large-context requests.
+      - OMNIROUTE_CHAT_MAX_HEAVY_IN_FLIGHT=2
+      - OMNIROUTE_CHAT_ADMISSION_HEALTHY_HEADROOM=4
     ports:
       - "127.0.0.1:${PROD_DASHBOARD_PORT:-20130}:${DASHBOARD_PORT:-${PORT:-20128}}"
       - "127.0.0.1:${PROD_API_PORT:-20131}:${API_PORT:-20129}"
       - "127.0.0.1:${PROD_LIVE_WS_PORT:-20132}:${LIVE_WS_PORT:-20132}"
     volumes:
       - omniroute-prod-data:/app/data
-    # 3328m (3.25 GiB) hard cap against the 2304 MiB V8 old-space ceiling
-    # (OMNIROUTE_MEMORY_MB in the prod .env), i.e. a full 1024 MiB of headroom
+    # 3840m (3.75 GiB) hard cap against the 2304 MiB V8 old-space ceiling
+    # (OMNIROUTE_MEMORY_MB in the prod .env), i.e. a full 1536 MiB of headroom
     # for native/buffer memory that lives outside the V8 heap. Was 4g until
-    # 2026-11-14: the sum of container caps across the host (4 + 4.5 + 0.768 =
+    # 2026-11-14: the sum of container caps across the host then (4 + 4.5 + 0.768 =
     # 9.27 GiB on an 11.68 GiB box) left no room to absorb a simultaneous worst
     # case. mem_reservation keeps the scheduling floor below the hard cap.
-    # mem_swappiness keeps reclaim in RAM.
-    mem_limit: 3328m
+    # 2026-12-02 bridge: raised from 3328m so the 0.82 recovery line (3148.8 MiB)
+    # sits above the measured 2611 MiB anon floor; 256 MiB under 4g.
+    # mem_swappiness was removed: cgroup v2 has no memory.swappiness, so Docker
+    # silently discarded it on this kernel.
+    mem_limit: 3840m
     mem_reservation: 2816m
-    mem_swappiness: 10
     logging:
       driver: json-file
       options:
@@ -58,11 +70,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
-      # 60s, not 15s: a cold start on this 6-vCPU host measured GET /login at
-      # 2904ms against the 5s timeout and Docker logged 5 consecutive timeouts
-      # before recovering (2026-11-15 deploy). The 5s timeout stays -- it is the
+      # 300s: the 2026-12-02 recreate measured ~4 minutes from container start
+      # to a listening /login, because boot runs Arena ELO, OpenRouter, ModelSync
+      # and CredentialHealth external syncs. The 5s timeout stays -- it is the
       # correct liveness signal; only the startup grace was too short.
-      start_period: 60s
+      start_period: 300s
 
 volumes:
   omniroute-prod-data:

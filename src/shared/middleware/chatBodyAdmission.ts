@@ -76,7 +76,11 @@ export const CHAT_HEAVY_MESSAGE_COUNT = parsePositiveInt(
 );
 export const CHAT_HEAVY_TOOL_COUNT = parsePositiveInt(
   process.env.OMNIROUTE_CHAT_HEAVY_TOOL_COUNT,
-  64
+  // 200, not 64 (2026-12-02): a standard Claude Code turn carries 127-142
+  // static tool definitions, so a 64-tool threshold classified every agent
+  // request as "heavy" and serialized the whole fleet through the heavyweight
+  // lease. Message/token/byte classification stays unchanged.
+  200
 );
 export const CHAT_HEAVY_ESTIMATED_TOKENS = parsePositiveInt(
   process.env.OMNIROUTE_CHAT_HEAVY_ESTIMATED_TOKENS,
@@ -659,7 +663,8 @@ function rejectionResponse(status: 413 | 503, hardMaxBytes: number): Response {
     ...CORS_HEADERS,
     "Content-Type": "application/json",
   };
-  if (!isPayload) headers["Retry-After"] = String(Math.max(1, Math.ceil(CHAT_ADMISSION_QUEUE_MAX_MS / 1000)));
+  if (!isPayload)
+    headers["Retry-After"] = String(Math.max(1, Math.ceil(CHAT_ADMISSION_QUEUE_MAX_MS / 1000)));
   return new Response(
     JSON.stringify({
       error: {
@@ -682,7 +687,8 @@ function structuralRejectionResponse(status: 413 | 503, maxMessages: number): Re
     ...CORS_HEADERS,
     "Content-Type": "application/json",
   };
-  if (!historyLimit) headers["Retry-After"] = String(Math.max(1, Math.ceil(CHAT_ADMISSION_QUEUE_MAX_MS / 1000)));
+  if (!historyLimit)
+    headers["Retry-After"] = String(Math.max(1, Math.ceil(CHAT_ADMISSION_QUEUE_MAX_MS / 1000)));
 
   return new Response(
     JSON.stringify({

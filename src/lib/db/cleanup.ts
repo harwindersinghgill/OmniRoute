@@ -38,6 +38,32 @@ export const MAX_TURN_NODES_ROWS = (() => {
 })();
 const CHUNK_TIME_BUDGET_MS = 2000;
 const CHUNK_LOOP_CAP = 200;
+// PERM-3: a dedicated turn-node cadence independent of the 6-hour auto-cleanup.
+// 48 ticks/day x 5,000 rows = 240,000 rows/day of drain capacity, which outruns
+// the measured 12k-79k rows/day insert rate and lets the backlog converge.
+const DEFAULT_TURN_NODES_CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
+// Node silently clamps out-of-range setInterval delays to 1 ms, which would
+// turn a typo into a delete loop. Require 1 minute .. the 32-bit timer ceiling.
+const MIN_TURN_NODES_INTERVAL_MS = 60 * 1000;
+const MAX_TIMER_INTERVAL_MS = 2_147_483_647;
+export const TURN_NODES_CLEANUP_INTERVAL_MS = (() => {
+  const raw = Number(process.env.OMNIROUTE_TURN_NODES_CLEANUP_INTERVAL_MS);
+  if (Number.isInteger(raw) && raw >= MIN_TURN_NODES_INTERVAL_MS && raw <= MAX_TIMER_INTERVAL_MS) {
+    return raw;
+  }
+  if (process.env.OMNIROUTE_TURN_NODES_CLEANUP_INTERVAL_MS !== undefined) {
+    console.warn("[Cleanup] Ignoring invalid OMNIROUTE_TURN_NODES_CLEANUP_INTERVAL_MS; using 30m");
+  }
+  return DEFAULT_TURN_NODES_CLEANUP_INTERVAL_MS;
+})();
+// Q3 (2026-12-02): 1,000-row chunks keep each synchronous SQLite block under
+// ~400 ms; five chunks per tick preserve the 5,000-row / 30 min drain target.
+const TURN_NODES_CHUNK_ROWS = 1000;
+const TURN_NODES_CHUNKS_PER_TICK = 5;
+/** Expired conversations examined per tick (indexed by last_seen_at). */
+const TURN_NODE_VICTIM_BATCH = 50;
+/** Wall-clock budget for one dedicated turn-node tick (all chunks). */
+const TURN_NODES_TICK_BUDGET_MS = 2500;
 
 interface CleanupResult {
   deleted: number;
@@ -47,6 +73,18 @@ interface CleanupResult {
 
 function getRetentionSettings() {
   return getUserDatabaseSettings().retention;
+}
+
+/**
+ * Operator-facing master switch. Also treats legacy non-boolean falsy values
+ * (`0`, `"0"`, `"false"`) as disabled — older flat settings merges did not
+ * coerce types, and a disabled switch must never delete history.
+ */
+export function isTurnNodeCleanupEnabled(
+  settings: { autoCleanupEnabled?: unknown } | undefined = getRetentionSettings()
+): boolean {
+  const value = settings?.autoCleanupEnabled;
+  return !(value === false || value === 0 || value === "0" || value === "false");
 }
 
 /**
@@ -219,7 +257,9 @@ export async function cleanupMcpAudit(): Promise<CleanupResult> {
 /**
  * Clean up old config_audit_log based on retention settings.
  */
-export async function cleanupConfigAudit(retentionDays = getRetentionSettings().configAudit): Promise<CleanupResult> {
+export async function cleanupConfigAudit(
+  retentionDays = getRetentionSettings().configAudit
+): Promise<CleanupResult> {
   const db = getDbInstance();
   const result: CleanupResult = { deleted: 0, errors: 0 };
 
@@ -260,7 +300,9 @@ export async function cleanupA2aEvents(): Promise<CleanupResult> {
     const runResult = stmt.run(cutoffISO);
     result.deleted = runResult.changes;
 
-    console.log(`[Cleanup] Deleted ${result.deleted} a2a_task_events older than ${retentionDays} days`);
+    console.log(
+      `[Cleanup] Deleted ${result.deleted} a2a_task_events older than ${retentionDays} days`
+    );
   } catch (err: unknown) {
     console.error("[Cleanup] Error cleaning a2a_task_events:", err);
     result.errors++;
@@ -444,6 +486,144 @@ export async function cleanupCcrBlocks(): Promise<CleanupResult> {
   return result;
 }
 
+export type TurnNodePruneResult = { deleted: number; drained: boolean };
+
+/** Structural shape shared by the singleton adapter and a disposable handle. */
+export type TurnNodePruneDatabase = {
+  prepare: (sql: string) => unknown;
+};
+
+export type TurnNodePruneOptions = {
+  /** Test hook: a disposable better-sqlite3 handle instead of the singleton. */
+  db?: TurnNodePruneDatabase;
+  now?: () => number;
+  /** Wall-clock budget for this tick; the remainder drains on the next one. */
+  budgetMs?: number;
+  /** Rows per DELETE statement. */
+  chunkSize?: number;
+  retentionDays?: number;
+};
+
+/**
+ * Expired conversations that still own turn nodes. Driven by
+ * idx_agentic_conversations_last_seen, with an EXISTS probe served by
+ * idx_turn_nodes_conversation.
+ */
+export const TURN_NODE_VICTIM_SQL = `SELECT c.id FROM agentic_conversations c
+   WHERE c.last_seen_at < ?
+     AND EXISTS (SELECT 1 FROM conversation_turn_nodes n WHERE n.conversation_id = c.id)
+   ORDER BY c.last_seen_at ASC
+   LIMIT ?`;
+
+/**
+ * Rowid-scoped delete inside ONE conversation, so the search is served by
+ * idx_turn_nodes_conversation instead of walking the whole old-node range. The
+ * NOT EXISTS re-check keeps a conversation that became active after selection.
+ */
+export const TURN_NODE_DELETE_SQL = `DELETE FROM conversation_turn_nodes WHERE rowid IN (
+     SELECT n.rowid FROM conversation_turn_nodes n
+     WHERE n.conversation_id = ?
+       AND n.last_seen_at < ?
+       AND NOT EXISTS (
+         SELECT 1 FROM agentic_conversations c
+         WHERE c.id = n.conversation_id AND c.last_seen_at >= ?
+       )
+     LIMIT ?)`;
+
+/**
+ * Nodes whose parent conversation row is already gone. They cannot be reached
+ * by the victim query, so a bounded orphan sweep runs after it.
+ */
+export const TURN_NODE_ORPHAN_SQL = `DELETE FROM conversation_turn_nodes WHERE rowid IN (
+     SELECT n.rowid FROM conversation_turn_nodes n
+     WHERE n.last_seen_at < ?
+       AND NOT EXISTS (SELECT 1 FROM agentic_conversations c WHERE c.id = n.conversation_id)
+     LIMIT ?)`;
+
+/**
+ * PERM-3: convergent turn-node retention. Runs on its own 30-minute scheduler,
+ * independent of the 6-hour auto-cleanup, so expired rows drain faster than the
+ * measured insert rate. Deletion is conversation-driven: select expired
+ * conversations (indexed), then delete their nodes in bounded 1,000-row chunks.
+ * The NOT EXISTS guard keeps every turn of a still-active conversation: node
+ * last_seen_at is written once at insert, so an old timestamp there does not
+ * mean the conversation is dead.
+ */
+export async function pruneExpiredTurnNodes(
+  options: TurnNodePruneOptions = {}
+): Promise<TurnNodePruneResult> {
+  const db = options.db ?? getDbInstance();
+  const now = options.now ?? Date.now;
+  const budgetMs = Math.max(0, options.budgetMs ?? TURN_NODES_TICK_BUDGET_MS);
+  const chunkSize = Math.max(1, options.chunkSize ?? TURN_NODES_CHUNK_ROWS);
+  const maxChunks = TURN_NODES_CHUNKS_PER_TICK;
+  const retentionDays = options.retentionDays ?? getRetentionSettings()?.callLogs ?? 30;
+  const cutoff = new Date(now());
+  cutoff.setDate(cutoff.getDate() - retentionDays);
+  const cutoffISO = cutoff.toISOString();
+
+  const victimsStmt = db.prepare(TURN_NODE_VICTIM_SQL) as {
+    all: (...params: unknown[]) => Array<{ id: string }>;
+  };
+  const deleteStmt = db.prepare(TURN_NODE_DELETE_SQL) as {
+    run: (...params: unknown[]) => { changes: number };
+  };
+
+  const deadline = now() + budgetMs;
+  const victims = now() < deadline ? victimsStmt.all(cutoffISO, TURN_NODE_VICTIM_BATCH) : [];
+  const orphanStmt = db.prepare(TURN_NODE_ORPHAN_SQL) as {
+    run: (...params: unknown[]) => { changes: number };
+  };
+  let deleted = 0;
+  let chunks = 0;
+  let lastShort = false;
+  let completed = true;
+
+  outer: for (const victim of victims) {
+    for (;;) {
+      if (chunks >= maxChunks || now() >= deadline) {
+        completed = false;
+        break outer;
+      }
+      const result = deleteStmt.run(victim.id, cutoffISO, cutoffISO, chunkSize);
+      deleted += result.changes;
+      chunks += 1;
+      lastShort = result.changes < chunkSize;
+      if (lastShort) {
+        break; // this conversation is drained; move to the next victim
+      }
+      if (chunks < maxChunks) {
+        // Yield so request handlers interleave with the deletes.
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+  }
+
+  // Orphan sweep: nodes whose parent conversation row is already gone cannot be
+  // reached by the victim query, so drain them here with the remaining budget.
+  if (chunks < maxChunks && now() < deadline) {
+    for (;;) {
+      if (chunks >= maxChunks || now() >= deadline) {
+        completed = false;
+        break;
+      }
+      const result = orphanStmt.run(cutoffISO, chunkSize);
+      deleted += result.changes;
+      chunks += 1;
+      lastShort = result.changes < chunkSize;
+      if (lastShort) break;
+      if (chunks < maxChunks) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+  } else if (victims.length > 0) {
+    completed = false;
+  }
+
+  const drained = completed && lastShort;
+  return { deleted, drained };
+}
+
 /**
  * Clean up old agentic_conversations and conversation_turn_nodes.
  * conversation_turn_nodes has accumulated 2.3M+ rows (1.5GB+) without any pruning.
@@ -592,9 +772,9 @@ export async function cleanupAgenticConversations(): Promise<CleanupResult> {
             .all(...slice) as Array<{ id: string }>;
           if (emptied.length === 0) continue;
           const delIds = emptied.map((r) => r.id);
-          db.prepare(`DELETE FROM agentic_conversations WHERE id IN (${delIds.map(() => "?").join(",")})`).run(
-            ...delIds
-          );
+          db.prepare(
+            `DELETE FROM agentic_conversations WHERE id IN (${delIds.map(() => "?").join(",")})`
+          ).run(...delIds);
         }
       }
     }
@@ -602,7 +782,9 @@ export async function cleanupAgenticConversations(): Promise<CleanupResult> {
     result.deleted = turns.deleted + convs.deleted + cappedDeleted;
     console.log(
       `[Cleanup] Deleted ${turns.deleted} turn nodes and ${convs.deleted} conversations older than ${retentionDays} days` +
-        (cappedDeleted > 0 ? `; volume cap removed ${cappedDeleted} more (max ${MAX_TURN_NODES_ROWS})` : "")
+        (cappedDeleted > 0
+          ? `; volume cap removed ${cappedDeleted} more (max ${MAX_TURN_NODES_ROWS})`
+          : "")
     );
   } catch (err: unknown) {
     console.error("[Cleanup] Error cleaning agentic conversations:", err);
@@ -792,16 +974,56 @@ function isResetUsageHistoryPeriod(period: string): period is ResetUsageHistoryP
  */
 const RESET_TARGETS: Array<DeleteByPeriodTarget & { resultKey: keyof ResetUsageHistoryResult }> = [
   { table: "usage_history", column: "timestamp", cutoff: "iso", resultKey: "deletedUsageHistory" },
-  { table: "daily_usage_summary", column: "date", cutoff: "date", resultKey: "deletedDailySummary" },
-  { table: "hourly_usage_summary", column: "date_hour", cutoff: "dateHour", resultKey: "deletedHourlySummary" },
+  {
+    table: "daily_usage_summary",
+    column: "date",
+    cutoff: "date",
+    resultKey: "deletedDailySummary",
+  },
+  {
+    table: "hourly_usage_summary",
+    column: "date_hour",
+    cutoff: "dateHour",
+    resultKey: "deletedHourlySummary",
+  },
   { table: "call_logs", column: "timestamp", cutoff: "iso", resultKey: "deletedCallLogs" },
-  { table: "request_detail_logs", column: "timestamp", cutoff: "iso", resultKey: "deletedRequestDetailLogs" },
+  {
+    table: "request_detail_logs",
+    column: "timestamp",
+    cutoff: "iso",
+    resultKey: "deletedRequestDetailLogs",
+  },
   { table: "proxy_logs", column: "timestamp", cutoff: "iso", resultKey: "deletedProxyLogs" },
-  { table: "relay_logs", column: "created_at", cutoff: "epochSeconds", resultKey: "deletedRelayLogs" },
-  { table: "compression_analytics", column: "timestamp", cutoff: "iso", resultKey: "deletedCompressionAnalytics" },
-  { table: "compression_run_telemetry", column: "timestamp", cutoff: "epochMs", resultKey: "deletedCompressionRunTelemetry" },
-  { table: "routing_decisions", column: "created_at", cutoff: "iso", resultKey: "deletedRoutingDecisions" },
-  { table: "quota_consumption", column: "updated_at", cutoff: "epochMs", resultKey: "deletedQuotaConsumption" },
+  {
+    table: "relay_logs",
+    column: "created_at",
+    cutoff: "epochSeconds",
+    resultKey: "deletedRelayLogs",
+  },
+  {
+    table: "compression_analytics",
+    column: "timestamp",
+    cutoff: "iso",
+    resultKey: "deletedCompressionAnalytics",
+  },
+  {
+    table: "compression_run_telemetry",
+    column: "timestamp",
+    cutoff: "epochMs",
+    resultKey: "deletedCompressionRunTelemetry",
+  },
+  {
+    table: "routing_decisions",
+    column: "created_at",
+    cutoff: "iso",
+    resultKey: "deletedRoutingDecisions",
+  },
+  {
+    table: "quota_consumption",
+    column: "updated_at",
+    cutoff: "epochMs",
+    resultKey: "deletedQuotaConsumption",
+  },
   { table: "token_ledger", column: "created_at", cutoff: "iso", resultKey: "deletedTokenLedger" },
 ];
 
@@ -907,6 +1129,7 @@ export async function cleanupProxyLogs(): Promise<CleanupResult> {
 
 const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 let _cleanupSchedulerTimer: ReturnType<typeof setInterval> | null = null;
+let _turnNodesCleanupTimer: ReturnType<typeof setInterval> | null = null;
 
 /**
  * Start the background cleanup scheduler. Runs cleanup on startup
@@ -951,12 +1174,34 @@ export function startCleanupScheduler(): void {
     }
   }, CLEANUP_INTERVAL_MS);
 
+  // PERM-3: dedicated turn-node drain, independent of the 6-hour sweep.
+  _turnNodesCleanupTimer = setInterval(async () => {
+    try {
+      // Honour the operator-facing master switch: the 30-minute drain must not
+      // delete history when automatic cleanup is disabled.
+      if (!isTurnNodeCleanupEnabled()) return;
+      const result = await pruneExpiredTurnNodes();
+      if (result.deleted > 0) {
+        console.log(`[Cleanup] Turn-node retention freed ${result.deleted} rows.`);
+      }
+    } catch (err) {
+      console.error("[Cleanup] Turn-node retention failed:", err);
+    }
+  }, TURN_NODES_CLEANUP_INTERVAL_MS);
+
   // Don't keep the process alive solely for cleanup.
   if (_cleanupSchedulerTimer && typeof _cleanupSchedulerTimer.unref === "function") {
     _cleanupSchedulerTimer.unref();
   }
+  if (_turnNodesCleanupTimer && typeof _turnNodesCleanupTimer.unref === "function") {
+    _turnNodesCleanupTimer.unref();
+  }
 
-  console.log("[Cleanup] Background cleanup scheduler started (every 6 hours).");
+  console.log(
+    `[Cleanup] Background cleanup scheduler started (every 6 hours; turn nodes every ${Math.round(
+      TURN_NODES_CLEANUP_INTERVAL_MS / 60_000
+    )} minutes).`
+  );
 }
 
 /**
@@ -966,5 +1211,9 @@ export function stopCleanupScheduler(): void {
   if (_cleanupSchedulerTimer) {
     clearInterval(_cleanupSchedulerTimer);
     _cleanupSchedulerTimer = null;
+  }
+  if (_turnNodesCleanupTimer) {
+    clearInterval(_turnNodesCleanupTimer);
+    _turnNodesCleanupTimer = null;
   }
 }
