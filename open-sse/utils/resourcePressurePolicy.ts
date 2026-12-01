@@ -20,6 +20,8 @@ export type ResourceSignals = {
   v8: { heapUsedBytes: number; heapLimitBytes: number };
   process: {
     rssBytes: number;
+    /** V8's total committed heap; optional so older fixtures keep compiling. */
+    heapTotalBytes?: number;
     externalBytes: number;
     arrayBuffersBytes: number;
     availableBytes: ResourceMetricBytes;
@@ -31,6 +33,10 @@ export type ResourceSignals = {
     highBytes: ResourceMetricBytes;
     fileBytes: ResourceMetricBytes;
     shmemBytes?: ResourceMetricBytes;
+    /** Resident anonymous memory from memory.stat (native + V8 committed pages). */
+    anonBytes?: ResourceMetricBytes;
+    /** memory.swap.current; 0 is a valid reading. */
+    swapBytes?: ResourceMetricBytes;
     events: {
       low: ResourceMetricBytes;
       high: ResourceMetricBytes;
@@ -70,19 +76,31 @@ export type ResourcePressureThresholds = {
   sustainedSamplesHigh: number;
   sustainedSamplesCritical: number;
   sustainedSamplesRecovery: number;
+  /**
+   * How long a critical state must hold with the working set BELOW
+   * criticalRatio before it downgrades to high (or normal when below
+   * recoveryRatio). Sample-count recovery alone can never fire when the
+   * process's resident floor sits above recoveryRatio: measured 2026-12-01,
+   * anon 2611 MiB / cap 3328 MiB = 0.785 > 0.75, so a tripped guard latched
+   * every chat request at 503 indefinitely.
+   */
+  criticalHoldMs: number;
   heapAbsoluteThresholdMb: number | null;
 };
 
 export const DEFAULT_RESOURCE_PRESSURE_THRESHOLDS: ResourcePressureThresholds = {
   highRatio: 0.85,
   criticalRatio: 0.92,
-  recoveryRatio: 0.75,
+  // Raised from 0.75 (2026-12-02): 0.75 sat below this workload's measured
+  // resident anon floor (0.785 of the cap), so recovery was unreachable.
+  recoveryRatio: 0.82,
   highPsiAvg10: 20,
   criticalPsiAvg10: 40,
   recoveryPsiAvg10: 10,
   sustainedSamplesHigh: 2,
   sustainedSamplesCritical: 2,
   sustainedSamplesRecovery: 3,
+  criticalHoldMs: 30_000,
   heapAbsoluteThresholdMb: null,
 };
 
@@ -101,10 +119,65 @@ function requirePositiveInteger(name: string, value: number): void {
   }
 }
 
+function envRatio(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+    console.warn(`[resourcePressure] Ignoring invalid ${name}; using ${fallback}`);
+    return fallback;
+  }
+  if (parsed === 0) {
+    console.warn(
+      `[resourcePressure] ${name}=0 makes ratio recovery unreachable; use a value above the resident floor`
+    );
+  }
+  return parsed;
+}
+
+function envHoldMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 3_600_000) {
+    console.warn(`[resourcePressure] Ignoring invalid ${name}; using ${fallback}`);
+    return fallback;
+  }
+  if (parsed === 0) {
+    console.warn(`[resourcePressure] ${name}=0 disables the critical hold window`);
+  }
+  return parsed;
+}
+
 export function resolveResourcePressureThresholds(
   partial: Partial<ResourcePressureThresholds> = {}
 ): ResourcePressureThresholds {
-  const resolved = { ...DEFAULT_RESOURCE_PRESSURE_THRESHOLDS, ...partial };
+  const resolved = {
+    ...DEFAULT_RESOURCE_PRESSURE_THRESHOLDS,
+    recoveryRatio: envRatio(
+      "OMNIROUTE_PRESSURE_RECOVERY_RATIO",
+      DEFAULT_RESOURCE_PRESSURE_THRESHOLDS.recoveryRatio
+    ),
+    criticalHoldMs: envHoldMs(
+      "OMNIROUTE_PRESSURE_CRITICAL_HOLD_MS",
+      DEFAULT_RESOURCE_PRESSURE_THRESHOLDS.criticalHoldMs
+    ),
+    ...partial,
+  };
+  // A bad env value must never crash module evaluation: the default runtime is
+  // constructed at import, so a typo like 0.9 would throw the ordering error
+  // below and take every chat route down. Fall back instead; explicit partial
+  // overrides (code/tests) still throw on invalid values.
+  if (
+    partial.recoveryRatio === undefined &&
+    process.env.OMNIROUTE_PRESSURE_RECOVERY_RATIO !== undefined &&
+    !(resolved.recoveryRatio < resolved.highRatio && resolved.highRatio < resolved.criticalRatio)
+  ) {
+    console.warn(
+      "[resourcePressure] Ignoring OMNIROUTE_PRESSURE_RECOVERY_RATIO; it violates recovery < high < critical"
+    );
+    resolved.recoveryRatio = DEFAULT_RESOURCE_PRESSURE_THRESHOLDS.recoveryRatio;
+  }
   requireFiniteRange("recoveryRatio", resolved.recoveryRatio, 0, 1);
   requireFiniteRange("highRatio", resolved.highRatio, 0, 1);
   requireFiniteRange("criticalRatio", resolved.criticalRatio, 0, 1);
@@ -127,6 +200,13 @@ export function resolveResourcePressureThresholds(
   requirePositiveInteger("sustainedSamplesHigh", resolved.sustainedSamplesHigh);
   requirePositiveInteger("sustainedSamplesCritical", resolved.sustainedSamplesCritical);
   requirePositiveInteger("sustainedSamplesRecovery", resolved.sustainedSamplesRecovery);
+  if (
+    !Number.isInteger(resolved.criticalHoldMs) ||
+    resolved.criticalHoldMs < 0 ||
+    resolved.criticalHoldMs > 3_600_000
+  ) {
+    throw new RangeError("criticalHoldMs must be an integer between 0 and 3600000");
+  }
   if (
     resolved.heapAbsoluteThresholdMb !== null &&
     (!Number.isFinite(resolved.heapAbsoluteThresholdMb) || resolved.heapAbsoluteThresholdMb <= 0)
@@ -217,6 +297,19 @@ export function workingSetBytes(cgroup: ResourceSignals["cgroup"]): number | nul
   return cgroup.currentBytes - reclaimableFile;
 }
 
+function workingSetRatio(signals: ResourceSignals): number | null {
+  const workingSet = workingSetBytes(signals.cgroup);
+  const max = signals.cgroup.maxBytes;
+  if (workingSet == null || max == null || max <= 0) return null;
+  return workingSet / max;
+}
+
+function hasPsiAbove(signals: ResourceSignals, limit: number): boolean {
+  return [signals.psi?.someAvg10, signals.psi?.fullAvg10].some(
+    (value) => value != null && value > limit
+  );
+}
+
 function isRecovered(signals: ResourceSignals, thresholds: ResourcePressureThresholds): boolean {
   const cgroupWorkingSetBytes = workingSetBytes(signals.cgroup);
   const ratios: Array<readonly [number | null, number | null]> = [
@@ -238,9 +331,7 @@ function isRecovered(signals: ResourceSignals, thresholds: ResourcePressureThres
   ) {
     return false;
   }
-  return ![signals.psi?.someAvg10, signals.psi?.fullAvg10].some(
-    (value) => value != null && value > thresholds.recoveryPsiAvg10
-  );
+  return !hasPsiAbove(signals, thresholds.recoveryPsiAvg10);
 }
 
 function hasCounterIncrease(previous: OomCounters, current: OomCounters): boolean {
@@ -280,6 +371,8 @@ export function createResourcePressureTracker(
   let state = initialState();
   let pending: RawLevel | null = null;
   let previousOom: OomCounters | null = null;
+  /** First sample of the current run with the working set below criticalRatio. */
+  let belowCriticalSinceMs: number | null = null;
 
   return {
     observe(signals) {
@@ -306,8 +399,10 @@ export function createResourcePressureTracker(
         elevatedStreak = 0;
         recoveryStreak = 0;
         pending = null;
+        belowCriticalSinceMs = null;
       } else if (severity === "normal") {
         recoveryStreak = 0;
+        belowCriticalSinceMs = null;
         if (raw.severity === "normal") {
           pending = null;
           elevatedStreak = 0;
@@ -343,6 +438,48 @@ export function createResourcePressureTracker(
         pending = null;
         elevatedStreak = 0;
         recoveryStreak = 0;
+        belowCriticalSinceMs = null;
+      } else if (severity === "critical") {
+        if (isRecovered(signals, thresholds)) {
+          // Legacy sample-count recovery stays authoritative when the working set
+          // is genuinely back under recoveryRatio.
+          pending = null;
+          elevatedStreak = 0;
+          recoveryStreak += 1;
+          belowCriticalSinceMs = null;
+          if (recoveryStreak >= thresholds.sustainedSamplesRecovery) {
+            severity = "normal";
+            reason = "none";
+            recoveryStreak = 0;
+          }
+        } else {
+          // PERM-1: time-decayed downgrade. A latched critical must clear after a
+          // sustained below-critical window even when the working set can never
+          // reach recoveryRatio (measured 2026-12-01: 0.785 anon of cap vs a
+          // 0.75 recovery line, i.e. an unreachable recovery target).
+          const ratio = workingSetRatio(signals);
+          const psiBelowRecovery = !hasPsiAbove(signals, thresholds.recoveryPsiAvg10);
+          if (ratio != null && ratio < thresholds.criticalRatio && psiBelowRecovery) {
+            if (belowCriticalSinceMs == null) belowCriticalSinceMs = signals.observedAtMs;
+            pending = null;
+            elevatedStreak = 0;
+            recoveryStreak = 0;
+            if (signals.observedAtMs - belowCriticalSinceMs >= thresholds.criticalHoldMs) {
+              // `normal` only when the raw classifier agrees: if another
+              // dimension (e.g. the V8 heap ratio) is still elevated, downgrade
+              // to `high` instead of masking it as normal.
+              severity =
+                raw.severity === "normal" && ratio <= thresholds.recoveryRatio ? "normal" : "high";
+              reason = severity === "normal" ? "none" : raw.reason;
+              belowCriticalSinceMs = null;
+            }
+          } else {
+            belowCriticalSinceMs = null;
+            pending = null;
+            elevatedStreak = 0;
+            recoveryStreak = 0;
+          }
+        }
       } else if (isRecovered(signals, thresholds)) {
         pending = null;
         elevatedStreak = 0;

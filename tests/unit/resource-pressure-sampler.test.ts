@@ -146,6 +146,7 @@ describe("sampleResourceSignals", () => {
     assert.deepEqual(signals.v8, { heapUsedBytes: 250 * MiB, heapLimitBytes: GiB });
     assert.deepEqual(signals.process, {
       rssBytes: 500 * MiB,
+      heapTotalBytes: 300 * MiB,
       externalBytes: 12 * MiB,
       arrayBuffersBytes: 3 * MiB,
       availableBytes: 4 * GiB,
@@ -157,6 +158,8 @@ describe("sampleResourceSignals", () => {
       highBytes: 966367641,
       fileBytes: 300 * MiB,
       shmemBytes: 100 * MiB,
+      anonBytes: 268435456,
+      swapBytes: null,
       events: { low: 1, high: 2, max: 3, oom: 4, oom_kill: 5 },
     });
     assert.equal(signals.psi?.someAvg10, 1.5);
@@ -186,6 +189,8 @@ describe("sampleResourceSignals", () => {
       highBytes: null,
       fileBytes: null,
       shmemBytes: null,
+      anonBytes: null,
+      swapBytes: null,
       events: null,
     });
     assert.equal(signals.psi, null);
