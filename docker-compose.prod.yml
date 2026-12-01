@@ -28,13 +28,14 @@ services:
       - OMNIROUTE_BASE_PATH=${OMNIROUTE_BASE_PATH:-}
       # 2026-12-02 runtime bridge (see Step-0 forensic report)
       - MALLOC_ARENA_MAX=2
-      # 2, not 6: docs/reference/ENVIRONMENT.md and docs/guides/DOCKER_GUIDE.md
-      # document one heavy slot per V8 heap as the safety boundary (#7849: two
-      # overlapping ~750k-token jobs abort ~12 GiB heaps). The 6-slot bridge is
-      # no longer needed because HEAVY_TOOL_COUNT=200 stops classifying the
-      # 127-142-tool agent turns that caused the 61 queue_timeout sheds.
+      # 2 heavy slots on a pressured heap, plus 4 healthy-heap headroom slots:
+      # 2 + 4 = 6 concurrent heavy / 1M-context requests while heapUsed/heap_size
+      # stays below the 0.75 shed ratio, throttling back to 2 under real heap
+      # pressure (docs/reference/ENVIRONMENT.md, docs/guides/DOCKER_GUIDE.md).
+      # HEAVY_TOOL_COUNT=200 keeps 127-142-tool agent turns out of the heavy
+      # class, so the headroom serves genuine large-context requests.
       - OMNIROUTE_CHAT_MAX_HEAVY_IN_FLIGHT=2
-      - OMNIROUTE_CHAT_ADMISSION_HEALTHY_HEADROOM=0
+      - OMNIROUTE_CHAT_ADMISSION_HEALTHY_HEADROOM=4
     ports:
       - "127.0.0.1:${PROD_DASHBOARD_PORT:-20130}:${DASHBOARD_PORT:-${PORT:-20128}}"
       - "127.0.0.1:${PROD_API_PORT:-20131}:${API_PORT:-20129}"
