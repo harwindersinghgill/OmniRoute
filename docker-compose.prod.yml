@@ -54,6 +54,13 @@ services:
     # silently discarded it on this kernel.
     mem_limit: 3840m
     mem_reservation: 2816m
+    # 2026-12-02 OOM harmony: bound container mem+swap to 4864m (3840m RAM +
+    # 1024m swap). Previously memswap was unset, so Docker granted another
+    # 7680 MiB of swap — a silent enabler of host swap exhaustion.
+    memswap_limit: 4864m
+    # -200 so the kernel picks jellyfin/rclone (now +100) and any runaway
+    # before it ever considers the proxy.
+    oom_score_adj: -200
     logging:
       driver: json-file
       options:
