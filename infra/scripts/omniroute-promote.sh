@@ -96,6 +96,12 @@ if [[ -f "${PROD}/.env" ]]; then
   chown processor_user:processor_user "${PROD}/.env"
 fi
 
+# Tag the outgoing image before it is replaced, so a bad promote can roll back.
+if docker image inspect omniroute:prod >/dev/null 2>&1; then
+  docker tag omniroute:prod "omniroute:prod-rollback-$(date +%Y%m%d)"
+  echo "Tagged outgoing image as omniroute:prod-rollback-$(date +%Y%m%d)"
+fi
+
 echo "Building omniroute:prod image (runner-from-artifacts)..."
 docker compose -f "${PROD}/docker-compose.prod.yml" build omniroute-prod
 
