@@ -570,7 +570,6 @@ export async function pruneExpiredTurnNodes(
   };
 
   const deadline = now() + budgetMs;
-  const victims = now() < deadline ? victimsStmt.all(cutoffISO, TURN_NODE_VICTIM_BATCH) : [];
   const orphanStmt = db.prepare(TURN_NODE_ORPHAN_SQL) as {
     run: (...params: unknown[]) => { changes: number };
   };
@@ -579,25 +578,55 @@ export async function pruneExpiredTurnNodes(
   let lastShort = false;
   let completed = true;
 
-  outer: for (const victim of victims) {
-    for (;;) {
-      if (chunks >= maxChunks || now() >= deadline) {
-        completed = false;
-        break outer;
-      }
-      const result = deleteStmt.run(victim.id, cutoffISO, cutoffISO, chunkSize);
-      deleted += result.changes;
-      chunks += 1;
-      lastShort = result.changes < chunkSize;
-      if (lastShort) {
-        break; // this conversation is drained; move to the next victim
-      }
-      if (chunks < maxChunks) {
-        // Yield so request handlers interleave with the deletes.
-        await new Promise((resolve) => setImmediate(resolve));
-      }
+  // Pack one 1,000-row chunk across as many expired conversations as it takes.
+  // Each DELETE is scoped to one conversation, so a whole chunk used to end as soon
+  // as that conversation ran short — a 12-row conversation burned a whole chunk and
+  // the rest of the fetched victims were abandoned, which is how the drain stalled
+  // at ~62 rows per tick instead of 5,000. Now a chunk keeps going through fresh
+  // victims until it fills, the deadline hits, or no expired conversations remain.
+  // Victims are re-fetched per chunk because the old single fetch was capped at
+  // TURN_NODE_VICTIM_BATCH (50) conversations — far fewer rows than 5 chunks hold.
+  while (chunks < maxChunks && now() < deadline) {
+    let remaining = chunkSize;
+    let victims = victimsStmt.all(cutoffISO, TURN_NODE_VICTIM_BATCH) as Array<{ id: string }>;
+    if (victims.length === 0) {
+      lastShort = true; // nothing left to delete: genuinely drained
+      break;
     }
+
+    // Refill the victim batch until this chunk is full or the expired set is empty.
+    while (remaining > 0 && now() < deadline) {
+      let batchChanges = 0;
+      for (const victim of victims) {
+        const result = deleteStmt.run(victim.id, cutoffISO, cutoffISO, remaining);
+        deleted += result.changes;
+        batchChanges += result.changes;
+        remaining -= result.changes;
+        if (remaining <= 0) break;
+      }
+      if (remaining <= 0 || now() >= deadline) break;
+      // The victim query says "has any node", the delete additionally requires the
+      // node to be past the cutoff, so a page can come back every time and delete
+      // nothing. Without this stop the refetch below would re-read the same page
+      // in a tight synchronous loop until the deadline.
+      if (batchChanges === 0) break;
+      // Batch exhausted but the chunk still has room, so more expired
+      // conversations exist beyond this page — page again.
+      victims = victimsStmt.all(cutoffISO, TURN_NODE_VICTIM_BATCH) as Array<{ id: string }>;
+      if (victims.length === 0) break;
+    }
+
+    chunks += 1;
+    if (remaining > 0) {
+      // A short chunk only means "drained" when the deadline was not the cause.
+      lastShort = true;
+      if (now() >= deadline) completed = false;
+      break;
+    }
+    // Yield so request handlers interleave with the deletes.
+    await new Promise((resolve) => setImmediate(resolve));
   }
+  if (chunks >= maxChunks) completed = false;
 
   // Orphan sweep: nodes whose parent conversation row is already gone cannot be
   // reached by the victim query, so drain them here with the remaining budget.
@@ -616,7 +645,9 @@ export async function pruneExpiredTurnNodes(
         await new Promise((resolve) => setImmediate(resolve));
       }
     }
-  } else if (victims.length > 0) {
+  } else if (chunks < maxChunks) {
+    // The sweep was never reached (deadline). Orphan nodes may still be pending,
+    // so this tick cannot claim the table is drained.
     completed = false;
   }
 
@@ -740,6 +771,9 @@ export async function cleanupAgenticConversations(): Promise<CleanupResult> {
       // pass was both an extra full scan and racy: the inner loop could delete
       // well past MAX_TURN_NODES_ROWS before the next count was taken.
       let excess = (countStmt.get() as { c: number }).c - MAX_TURN_NODES_ROWS;
+      // Under the ceiling there is nothing to cap, so skip the whole pass. The
+      // victimsStmt scan alone walks the node table via EXISTS on every
+      // conversation, which is pure waste when no row can be deleted.
       capLoop: for (let chunks = 0; chunks < CHUNK_LOOP_CAP; chunks++) {
         if (Date.now() >= deadline || excess <= 0) break;
         const victims = victimsStmt.all(MAX_CAP_CONVERSATIONS_PER_TICK) as Array<{ id: string }>;

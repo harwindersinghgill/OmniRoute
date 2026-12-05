@@ -3,7 +3,13 @@ import fs from "node:fs";
 import { DEFAULT_DATABASE_SETTINGS, type DatabaseSettings } from "@/types/databaseSettings";
 
 import { backupDbFile } from "./backup";
-import { DATA_DIR, SQLITE_FILE, applyDatabaseOptimizationSettings, getDbInstance } from "./core";
+import {
+  DATA_DIR,
+  SQLITE_FILE,
+  applyDatabaseOptimizationSettings,
+  applyEnvSqliteOverrides,
+  getDbInstance,
+} from "./core";
 import { invalidateDbCache } from "./readCache";
 import { getDatabaseStats } from "./stats";
 import { getState as getVacuumSchedulerState, refreshVacuumScheduler } from "./vacuumScheduler";
@@ -308,6 +314,10 @@ export function updateDatabaseSettings(
   invalidateDbCache("settings");
   if (optimizationUpdated) {
     applyDatabaseOptimizationSettings(nextSettings.optimization);
+    // Saving Storage settings re-applies the stored cache_size, which would undo an
+    // OMNIROUTE_SQLITE_CACHE_KB/MMAP_MB override until the next restart. Env wins
+    // over the dashboard value, at init and here.
+    applyEnvSqliteOverrides(getDbInstance());
     refreshVacuumScheduler();
   }
 

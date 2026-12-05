@@ -189,6 +189,45 @@ export function closeProbeIfSafe(adapter: SqliteDatabase | null | undefined): vo
   if (adapter.open) adapter.close();
 }
 
+/**
+ * Clamp an env var to an integer in [min, max]. Blank/unset/non-finite → undefined
+ * so the caller leaves the stored UI setting alone (env unset must never reset a
+ * value the operator tuned in the dashboard).
+ */
+function readClampedEnvInt(raw: string | undefined, min: number, max: number): number | undefined {
+  if (typeof raw !== "string" || raw.trim().length === 0) return undefined;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed)) return undefined;
+  return Math.min(max, Math.max(min, Math.trunc(parsed)));
+}
+
+/**
+ * Env overrides for the SQLite page cache and mmap window, applied AFTER
+ * applyStoredDatabaseOptimizationSettings() so an explicitly set env var wins
+ * over the dashboard setting. Unset env = stored/default value stays authoritative.
+ *
+ * A 2.7 GiB storage.sqlite with a 16 MiB cache re-reads B-tree interior pages as
+ * pread64() syscalls on every lookup; raising the cache and mmap window moves
+ * those pages into process memory instead of the kernel.
+ */
+export function applyEnvSqliteOverrides(db: SqliteDatabase): void {
+  const cacheKb = readClampedEnvInt(process.env.OMNIROUTE_SQLITE_CACHE_KB, 2048, 262144);
+  if (cacheKb !== undefined) {
+    db.pragma(`cache_size = -${cacheKb}`);
+  }
+  // mmap_size is best-effort: the stored-setting block above is wrapped for the same
+  // reason (the pragma is not available in every runtime). A boot must not fail
+  // because an operator set the knob where the adapter rejects it.
+  try {
+    const mmapMb = readClampedEnvInt(process.env.OMNIROUTE_SQLITE_MMAP_MB, 0, 3072);
+    if (mmapMb !== undefined) {
+      db.pragma(`mmap_size = ${mmapMb * 1024 * 1024}`);
+    }
+  } catch {
+    // Leave the stored/default mmap window in place.
+  }
+}
+
 function openSqliteDatabase(sqliteFile: string, options?: Record<string, unknown>): SqliteDatabase {
   const adapter = tryOpenSync(sqliteFile, options);
   if (adapter) return adapter;
@@ -1334,6 +1373,8 @@ export function getDbInstance(): SqliteDatabase {
   } catch {
     // mmap_size is best-effort; not available in all runtimes (e.g. web)
   }
+
+  applyEnvSqliteOverrides(db);
 
   offloadLegacyCallLogDetails(db);
 

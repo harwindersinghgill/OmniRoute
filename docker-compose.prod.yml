@@ -25,6 +25,11 @@ services:
       - API_HOST=${API_HOST:-0.0.0.0}
       - HOSTNAME=0.0.0.0
       - DATA_DIR=/app/data
+      # SQLite page cache and mmap window: the 2.7 GiB storage.sqlite re-reads B-tree
+      # interior pages as pread64() syscalls under a 16 MiB dashboard cache. These beat
+      # the stored dashboard values (src/lib/db/core.ts::applyEnvSqliteOverrides).
+      - OMNIROUTE_SQLITE_CACHE_KB=65536
+      - OMNIROUTE_SQLITE_MMAP_MB=1024
       - OMNIROUTE_BASE_PATH=${OMNIROUTE_BASE_PATH:-}
       # 2026-12-02 runtime bridge (see Step-0 forensic report)
       - MALLOC_ARENA_MAX=2
