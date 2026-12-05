@@ -60,13 +60,14 @@ const IGNORE_FROM_CODE = new Set([
   // Dedicated turn-node retention cadence: documented in ENVIRONMENT.md, read
   // from the operator .env (not templated in .env.example).
   "OMNIROUTE_TURN_NODES_CLEANUP_INTERVAL_MS",
-  // Operator-only DB tuning knobs, documented in ENVIRONMENT.md and set through
-  // the production container's environment: the turn-node row ceiling
-  // (src/lib/db/cleanup.ts), the runtime-bridge recovery ratio
-  // (open-sse/utils/resourcePressurePolicy.ts), and the SQLite page-cache /
-  // mmap overrides (src/lib/db/core.ts::applyEnvSqliteOverrides). Deliberately
-  // not templated in .env.example, since a stock install must keep the stored
-  // dashboard settings authoritative.
+  // Operator-only DB tuning knobs, set through the production container's
+  // environment: the turn-node row ceiling (src/lib/db/cleanup.ts), the
+  // runtime-bridge recovery ratio (open-sse/utils/resourcePressurePolicy.ts),
+  // and the SQLite page-cache / mmap overrides
+  // (src/lib/db/core.ts::applyEnvSqliteOverrides). Deliberately not templated in
+  // .env.example, since a stock install must keep the stored dashboard settings
+  // authoritative. The two SQLITE_* vars are also documented in ENVIRONMENT.md;
+  // the other two are not, a pre-existing gap this allowlist does not close.
   "OMNIROUTE_MAX_TURN_NODES_ROWS",
   "OMNIROUTE_PRESSURE_RECOVERY_RATIO",
   "OMNIROUTE_SQLITE_CACHE_KB",

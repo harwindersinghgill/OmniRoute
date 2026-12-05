@@ -100,6 +100,40 @@ describe("applyEnvSqliteOverrides", () => {
     }
   });
 
+  it("clamps the cache upper bound and treats negatives as the floor", () => {
+    process.env.OMNIROUTE_SQLITE_CACHE_KB = "999999999"; // above ceiling 262144
+    delete process.env.OMNIROUTE_SQLITE_MMAP_MB;
+    const db = openWithStoredSettings();
+    try {
+      core.applyEnvSqliteOverrides(db);
+      assert.equal(db.pragma("cache_size", { simple: true }), -262144);
+    } finally {
+      db.close();
+    }
+
+    process.env.OMNIROUTE_SQLITE_CACHE_KB = "-4096"; // negative clamps to the floor
+    const db2 = openWithStoredSettings();
+    try {
+      core.applyEnvSqliteOverrides(db2);
+      assert.equal(db2.pragma("cache_size", { simple: true }), -2048);
+    } finally {
+      db2.close();
+    }
+  });
+
+  it("accepts a numeric prefix in the string the way Number() does", () => {
+    // Number("65536kb") is NaN, so this must fall back rather than half-apply.
+    process.env.OMNIROUTE_SQLITE_CACHE_KB = "65536kb";
+    delete process.env.OMNIROUTE_SQLITE_MMAP_MB;
+    const db = openWithStoredSettings();
+    try {
+      core.applyEnvSqliteOverrides(db);
+      assert.equal(db.pragma("cache_size", { simple: true }), -16384);
+    } finally {
+      db.close();
+    }
+  });
+
   it("accepts mmap 0 as an explicit 'disable mmap' request", () => {
     delete process.env.OMNIROUTE_SQLITE_CACHE_KB;
     process.env.OMNIROUTE_SQLITE_MMAP_MB = "0";

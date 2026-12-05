@@ -596,13 +596,20 @@ export async function pruneExpiredTurnNodes(
 
     // Refill the victim batch until this chunk is full or the expired set is empty.
     while (remaining > 0 && now() < deadline) {
+      let batchChanges = 0;
       for (const victim of victims) {
         const result = deleteStmt.run(victim.id, cutoffISO, cutoffISO, remaining);
         deleted += result.changes;
+        batchChanges += result.changes;
         remaining -= result.changes;
         if (remaining <= 0) break;
       }
       if (remaining <= 0 || now() >= deadline) break;
+      // The victim query says "has any node", the delete additionally requires the
+      // node to be past the cutoff, so a page can come back every time and delete
+      // nothing. Without this stop the refetch below would re-read the same page
+      // in a tight synchronous loop until the deadline.
+      if (batchChanges === 0) break;
       // Batch exhausted but the chunk still has room, so more expired
       // conversations exist beyond this page — page again.
       victims = victimsStmt.all(cutoffISO, TURN_NODE_VICTIM_BATCH) as Array<{ id: string }>;
@@ -638,6 +645,10 @@ export async function pruneExpiredTurnNodes(
         await new Promise((resolve) => setImmediate(resolve));
       }
     }
+  } else if (chunks < maxChunks) {
+    // The sweep was never reached (deadline). Orphan nodes may still be pending,
+    // so this tick cannot claim the table is drained.
+    completed = false;
   }
 
   const drained = completed && lastShort;

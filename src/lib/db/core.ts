@@ -215,9 +215,16 @@ export function applyEnvSqliteOverrides(db: SqliteDatabase): void {
   if (cacheKb !== undefined) {
     db.pragma(`cache_size = -${cacheKb}`);
   }
-  const mmapMb = readClampedEnvInt(process.env.OMNIROUTE_SQLITE_MMAP_MB, 0, 3072);
-  if (mmapMb !== undefined) {
-    db.pragma(`mmap_size = ${mmapMb * 1024 * 1024}`);
+  // mmap_size is best-effort: the stored-setting block above is wrapped for the same
+  // reason (the pragma is not available in every runtime). A boot must not fail
+  // because an operator set the knob where the adapter rejects it.
+  try {
+    const mmapMb = readClampedEnvInt(process.env.OMNIROUTE_SQLITE_MMAP_MB, 0, 3072);
+    if (mmapMb !== undefined) {
+      db.pragma(`mmap_size = ${mmapMb * 1024 * 1024}`);
+    }
+  } catch {
+    // Leave the stored/default mmap window in place.
   }
 }
 

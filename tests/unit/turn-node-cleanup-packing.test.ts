@@ -125,25 +125,81 @@ describe("PERM-3 chunk packing across conversations", () => {
     }
   });
 
+  it("does not spin when a victim page yields no deletable rows", async () => {
+    // The victim query only asks "has any node"; the delete additionally requires the
+    // node to be past the cutoff. An expired conversation whose nodes are all recent
+    // therefore matches every page but deletes nothing. Without a no-progress stop the
+    // refetch would re-read that same page until the deadline.
+    const db = new Database(":memory:");
+    try {
+      createSchema(db);
+      db.prepare("INSERT INTO agentic_conversations (id, last_seen_at) VALUES (?, ?)").run(
+        "expired-header",
+        EXPIRED_AT
+      );
+      const insertNode = db.prepare(
+        "INSERT INTO conversation_turn_nodes (id, conversation_id, last_seen_at) VALUES (?, ?, ?)"
+      );
+      for (let n = 0; n < 10; n += 1) {
+        insertNode.run(`recent-${n}`, "expired-header", ACTIVE_AT);
+      }
+
+      let nowCalls = 0;
+      // Must start at the real time: the cutoff is derived from the first read, so a
+      // stub near the epoch would put the cutoff in 1969 and expire nothing.
+      const base = Date.now();
+      const now = () => {
+        nowCalls += 1;
+        return base + nowCalls;
+      };
+      const result = await mod.pruneExpiredTurnNodes({
+        db,
+        retentionDays: 30,
+        budgetMs: 60_000,
+        now,
+      });
+
+      assert.equal(result.deleted, 0);
+      assert.equal(countAll(db), 10);
+      // Bounded number of clock reads: the no-progress stop ends the page loop.
+      assert.ok(nowCalls < 20, `expected a quick stop, but now() was read ${nowCalls} times`);
+    } finally {
+      db.close();
+    }
+  });
+
   it("reports not-drained when the deadline cuts a chunk short", async () => {
     const db = new Database(":memory:");
     try {
       seedManySmallConversations(db);
-      // Real Date.now bumping by 1 ms per call: the expiry check bills time, so a
-      // frozen stub would block the loop before it ever runs. The budget of 1 ms is
-      // spent within the first few calls, leaving the chunk short.
-      let clock = 0;
+      // A clock that crosses the deadline only after the loop has started, so this
+      // really exercises the "short chunk caused by the deadline" branch instead of
+      // exiting before the first iteration. Each call advances 1 ms; the budget is
+      // 100 ms, and each page pass bills at least one read.
+      // Real start (the cutoff comes from the first read). Only every third read
+      // advances the clock, so the deadline is tied to work done rather than to the
+      // exact number of checks the loop happens to make.
+      let clock = Date.now();
+      let nowCalls = 0;
       const now = () => {
-        clock += 1;
+        nowCalls += 1;
+        if (nowCalls % 3 === 0) clock += 20;
         return clock;
       };
       const result = await mod.pruneExpiredTurnNodes({
         db,
         retentionDays: 30,
-        budgetMs: 1,
+        // 23 pages are needed to fill one 1,000-row chunk; the budget below lets
+        // several pages complete, then expires mid-chunk.
+        budgetMs: 60,
         now,
       });
-      assert.equal(result.drained, false);
+      // The loop ran and deleted some rows, but the deadline cut the chunk short.
+      assert.ok(
+        result.deleted > 0,
+        `expected the loop to delete before the deadline (deleted=${result.deleted}, nowCalls=${nowCalls})`
+      );
+      assert.equal(result.drained, false, `deleted=${result.deleted} nowCalls=${nowCalls}`);
       // Active rows survive regardless of where the deadline lands.
       assert.equal(countWhere(db, "active-0"), 25);
       assert.equal(countWhere(db, "active-1"), 25);
